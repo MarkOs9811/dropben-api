@@ -172,10 +172,15 @@ class PortalEntregaController extends Controller
             ['ContentType' => $contentType]
         );
 
-        $headers = array_merge(
-            ['Content-Type' => $contentType],
-            $presigned['headers'] ?? []
-        );
+        $rawHeaders = $presigned['headers'] ?? [];
+        $headers = ['Content-Type' => $contentType];
+
+        foreach ($rawHeaders as $name => $value) {
+            if (in_array(strtolower($name), ['host', 'content-type'], true)) {
+                continue;
+            }
+            $headers[$name] = is_array($value) ? implode(', ', $value) : (string) $value;
+        }
 
         return response()->json([
             'upload_url' => $presigned['url'],
@@ -207,7 +212,16 @@ class PortalEntregaController extends Controller
             ->where('id', $data['requisito_id'])
             ->firstOrFail();
 
-        $entregaPrevia = Entrega::where('envio_id', $envio->id)
+        if (!empty($data['archivo_key'])) {
+            $prefijoEsperado = "workspaces/{$solicitud->workspace_id}/solicitudes/{$solicitud->id}/envios/{$envio->id}/";
+            abort_unless(
+                str_starts_with($data['archivo_key'], $prefijoEsperado) && !str_contains($data['archivo_key'], '..'),
+                403,
+                'La ruta del archivo no corresponde a este envío.'
+            );
+        }
+
+        $entregaPrevia = $envio->entregas()
             ->where('requisito_id', $requisito->id)
             ->first();
 
@@ -223,11 +237,8 @@ class PortalEntregaController extends Controller
             }
         }
 
-        $entrega = Entrega::updateOrCreate(
-            [
-                'envio_id' => $envio->id,
-                'requisito_id' => $requisito->id,
-            ],
+        $entrega = $envio->entregas()->updateOrCreate(
+            ['requisito_id' => $requisito->id],
             [
                 'valor_texto' => $data['valor_texto'] ?? null,
                 'archivo_key' => $data['archivo_key'] ?? null,

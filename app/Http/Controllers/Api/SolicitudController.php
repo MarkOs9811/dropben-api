@@ -19,16 +19,7 @@ class SolicitudController extends Controller
         $workspace = $request->user()->workspaces()->firstOrFail();
 
         $solicitudes = $workspace->solicitudes()
-            ->withCount([
-                'requisitos',
-                'envios',
-                'envios as envios_completados_count' => function ($query) {
-                    $query->whereIn('estado', ['enviado', 'aprobado']);
-                },
-                'requisitos as requisitos_entregados_count' => function ($query) {
-                    $query->whereHas('entregas');
-                },
-            ])
+            ->withCount($this->conteosSolicitud())
             ->latest()
             ->get();
 
@@ -70,7 +61,7 @@ class SolicitudController extends Controller
                 'descripcion' => $data['descripcion'] ?? null,
                 'cliente_nombre' => $esProyecto ? $data['cliente_nombre'] : null,
                 'cliente_email' => $esProyecto ? ($data['cliente_email'] ?? null) : null,
-                'slug' => Str::lower(Str::random(10)),
+                'slug' => $this->generarSlugUnico(),
                 'estado' => 'pendiente',
                 'fecha_limite' => $data['fecha_limite'] ?? null,
             ]);
@@ -109,19 +100,28 @@ class SolicitudController extends Controller
 
         $solicitud->load([
             'requisitos' => fn($q) => $q->orderBy('orden'),
+            'requisitos.entregas' => fn($q) => $q->orderBy('id'),
             'requisitos.entregas.envio',
             'envios' => fn($q) => $q->latest(),
+            'envios.entregas' => fn($q) => $q->orderBy('id'),
             'envios.entregas.requisito',
         ]);
 
-        // Adjuntar URLs temporales de R2 tanto en la vista agrupada por envío (Servicio)
-        // como en la vista por requisito (Proyecto)
-        $solicitud->envios->each(function ($envio) {
-            $envio->entregas->each(fn($entrega) => $this->attachDownloadUrl($entrega));
+        $solicitud->loadCount($this->conteosSolicitud());
+
+        // Caché por archivo_key para no firmar dos veces el mismo objeto de R2
+        $urlCache = [];
+
+        $solicitud->envios->each(function ($envio) use (&$urlCache) {
+            $envio->entregas->each(function ($entrega) use (&$urlCache) {
+                $this->attachDownloadUrl($entrega, $urlCache);
+            });
         });
 
-        $solicitud->requisitos->each(function ($requisito) {
-            $requisito->entregas->each(fn($entrega) => $this->attachDownloadUrl($entrega));
+        $solicitud->requisitos->each(function ($requisito) use (&$urlCache) {
+            $requisito->entregas->each(function ($entrega) use (&$urlCache) {
+                $this->attachDownloadUrl($entrega, $urlCache);
+            });
         });
 
         return response()->json(['solicitud' => $solicitud]);
@@ -134,22 +134,42 @@ class SolicitudController extends Controller
             'comentario_correccion' => ['nullable', 'string', 'required_if:estado_revision,correccion'],
         ]);
 
+        $comentario = $data['estado_revision'] === 'correccion'
+            ? trim((string) ($data['comentario_correccion'] ?? ''))
+            : null;
+
+        if ($data['estado_revision'] === 'correccion' && $comentario === '') {
+            return response()->json([
+                'message' => 'Escribe una observación para solicitar una corrección.',
+                'errors' => [
+                    'comentario_correccion' => ['Escribe una observación para solicitar una corrección.'],
+                ],
+            ], 422);
+        }
+
         $workspace = $request->user()->workspaces()->firstOrFail();
         $envio = $entrega->envio;
-        $solicitud = $envio ? $envio->solicitud : $entrega->requisito->solicitud;
+        $solicitud = $envio?->solicitud ?? $entrega->requisito?->solicitud;
 
+        abort_if(!$solicitud, 404, 'No se encontró la solicitud asociada a esta entrega.');
         abort_if($solicitud->workspace_id !== $workspace->id, 403);
 
-        $entrega->update([
-            'estado_revision' => $data['estado_revision'],
-            'comentario_correccion' => $data['estado_revision'] === 'correccion'
-                ? $data['comentario_correccion']
-                : null,
-        ]);
+        DB::transaction(function () use ($entrega, $envio, $solicitud, $data, $comentario) {
+            $entrega->update([
+                'estado_revision' => $data['estado_revision'],
+                'comentario_correccion' => $comentario,
+            ]);
 
-        if ($envio) {
-            // Evaluar pendientes únicamente dentro del envío de ESTE cliente/postulante
-            $pendientesEnEnvio = $solicitud->requisitos()
+            if (!$envio) {
+                return;
+            }
+
+            // Evaluar primero si queda cualquier corrección pendiente (obligatoria u opcional)
+            $tieneCorrecciones = $envio->entregas()
+                ->where('estado_revision', 'correccion')
+                ->exists();
+
+            $pendientesObligatorios = $solicitud->requisitos()
                 ->where('obligatorio', true)
                 ->whereDoesntHave('entregas', function ($q) use ($envio) {
                     $q->where('envio_id', $envio->id)
@@ -157,40 +177,32 @@ class SolicitudController extends Controller
                 })
                 ->count();
 
-            if ($pendientesEnEnvio === 0) {
-                $envio->update(['estado' => 'aprobado']);
-            } elseif ($data['estado_revision'] === 'correccion') {
+            if ($tieneCorrecciones) {
                 $envio->update(['estado' => 'observado']);
-            } else {
-                $envio->update(['estado' => 'en_revision']);
-            }
 
-            // Si es Proyecto (1 a 1), sincronizar el estado general de la solicitud
-            if ($solicitud->tipo === 'proyecto') {
-                if ($pendientesEnEnvio === 0) {
-                    $solicitud->update(['estado' => 'completado']);
-                } elseif ($data['estado_revision'] === 'correccion') {
+                if ($solicitud->tipo === 'proyecto') {
                     $solicitud->update(['estado' => 'pendiente']);
                 }
+            } elseif ($pendientesObligatorios === 0) {
+                $envio->update(['estado' => 'aprobado']);
+
+                if ($solicitud->tipo === 'proyecto') {
+                    $solicitud->update(['estado' => 'completado']);
+                }
+            } else {
+                $envio->update(['estado' => 'en_revision']);
+
+                if ($solicitud->tipo === 'proyecto') {
+                    $solicitud->update(['estado' => 'en_revision']);
+                }
             }
-        }
+        });
 
         return response()->json([
-            'entrega' => $entrega,
+            'entrega' => $entrega->fresh(),
             'envio' => $envio?->fresh(),
+            'solicitud_estado' => $solicitud->fresh()->estado,
         ]);
-    }
-
-    private function attachDownloadUrl(Entrega $entrega): void
-    {
-        if ($entrega->archivo_key) {
-            /** @var \Illuminate\Filesystem\AwsS3V3Adapter $disk */
-            $disk = Storage::disk('r2');
-            $entrega->download_url = $disk->temporaryUrl(
-                $entrega->archivo_key,
-                now()->addMinutes(30)
-            );
-        }
     }
 
     public function update(Request $request, Solicitud $solicitud)
@@ -216,15 +228,20 @@ class SolicitudController extends Controller
             unset($data['cliente_nombre'], $data['cliente_email']);
         }
 
-        $solicitud->update($data);
+        DB::transaction(function () use ($solicitud, $data) {
+            $solicitud->update($data);
 
-        // Si es Proyecto (1:1), mantener sincronizados los datos del cliente en su envío único
-        if ($solicitud->tipo === 'proyecto' && (array_key_exists('cliente_nombre', $data) || array_key_exists('cliente_email', $data))) {
-            $solicitud->envios()->first()?->update([
-                'cliente_nombre' => $solicitud->cliente_nombre ?? 'Cliente',
-                'cliente_email' => $solicitud->cliente_email ?? '',
-            ]);
-        }
+            // Si es Proyecto (1:1), mantener sincronizados los datos del cliente en su envío único
+            if (
+                $solicitud->tipo === 'proyecto' &&
+                (array_key_exists('cliente_nombre', $data) || array_key_exists('cliente_email', $data))
+            ) {
+                $solicitud->envios()->first()?->update([
+                    'cliente_nombre' => $solicitud->cliente_nombre ?? 'Cliente',
+                    'cliente_email' => $solicitud->cliente_email ?? '',
+                ]);
+            }
+        });
 
         return response()->json(['solicitud' => $solicitud->fresh()]);
     }
@@ -259,7 +276,9 @@ class SolicitudController extends Controller
     public function updateRequisito(Request $request, Requisito $requisito)
     {
         $workspace = $request->user()->workspaces()->firstOrFail();
-        abort_if($requisito->solicitud->workspace_id !== $workspace->id, 403);
+        $solicitud = $requisito->solicitud;
+        abort_if(!$solicitud, 404);
+        abort_if($solicitud->workspace_id !== $workspace->id, 403);
 
         $data = $request->validate([
             'titulo' => ['sometimes', 'required', 'string', 'max:200'],
@@ -270,6 +289,16 @@ class SolicitudController extends Controller
             'orden' => ['sometimes', 'integer', 'min:0'],
         ]);
 
+        if (
+            isset($data['tipo']) &&
+            $data['tipo'] !== $requisito->tipo &&
+            $requisito->entregas()->exists()
+        ) {
+            return response()->json([
+                'message' => 'No se puede cambiar el tipo de un requisito que ya tiene entregas registradas.',
+            ], 422);
+        }
+
         $requisito->update($data);
 
         return response()->json(['requisito' => $requisito->fresh()]);
@@ -279,6 +308,7 @@ class SolicitudController extends Controller
     {
         $workspace = $request->user()->workspaces()->firstOrFail();
         $solicitud = $requisito->solicitud;
+        abort_if(!$solicitud, 404);
         abort_if($solicitud->workspace_id !== $workspace->id, 403);
 
         if ($requisito->entregas()->exists()) {
@@ -296,5 +326,64 @@ class SolicitudController extends Controller
         $requisito->delete();
 
         return response()->json(['message' => 'Requisito eliminado correctamente.']);
+    }
+
+    private function conteosSolicitud(): array
+    {
+        return [
+            'requisitos',
+            'envios',
+            'envios as envios_completados_count' => function ($query) {
+                $query->whereIn('estado', ['enviado', 'aprobado']);
+            },
+            'requisitos as requisitos_entregados_count' => function ($query) {
+                $query->whereHas('entregas', function ($q) {
+                    $q->where(function ($sub) {
+                        $sub->whereNotNull('archivo_key')
+                            ->orWhere(function ($texto) {
+                                $texto->whereNotNull('valor_texto')
+                                    ->where('valor_texto', '!=', '')
+                                    ->where('valor_texto', '!=', 'false');
+                            });
+                    });
+                });
+            },
+        ];
+    }
+
+    private function generarSlugUnico(): string
+    {
+        do {
+            $slug = Str::lower(Str::random(10));
+        } while (Solicitud::where('slug', $slug)->exists());
+
+        return $slug;
+    }
+
+    private function attachDownloadUrl(Entrega $entrega, array &$urlCache = []): void
+    {
+        if (!$entrega->archivo_key) {
+            return;
+        }
+
+        if (array_key_exists($entrega->archivo_key, $urlCache)) {
+            $entrega->download_url = $urlCache[$entrega->archivo_key];
+            return;
+        }
+
+        try {
+            /** @var \Illuminate\Filesystem\AwsS3V3Adapter $disk */
+            $disk = Storage::disk('r2');
+            $url = $disk->temporaryUrl(
+                $entrega->archivo_key,
+                now()->addMinutes(30)
+            );
+        } catch (\Throwable $e) {
+            report($e);
+            $url = null;
+        }
+
+        $urlCache[$entrega->archivo_key] = $url;
+        $entrega->download_url = $url;
     }
 }
