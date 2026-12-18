@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\AuthController;
+use App\Http\Controllers\Api\PlanesController;
 use App\Http\Controllers\Api\PortalEntregaController;
 use App\Http\Controllers\Api\SolicitudController;
 use App\Http\Controllers\Api\SoporteTicketController;
@@ -41,4 +42,8 @@ Route::middleware('auth:sanctum')->group(function () {
     // Soporte SaaS
     Route::get('/soporte', [SoporteTicketController::class, 'index']);
     Route::post('/soporte', [SoporteTicketController::class, 'store']);
+
+    // Ruta para Planes
+
+    Route::get('/planes', [PlanesController::class, 'index']);
 });

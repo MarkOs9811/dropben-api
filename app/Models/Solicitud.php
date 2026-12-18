@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 
@@ -40,5 +41,16 @@ class Solicitud extends Model
     public function requisitos(): HasMany
     {
         return $this->hasMany(Requisito::class)->orderBy('orden');
+    }
+    public function colaboradores(): BelongsToMany
+    {
+        return $this->belongsToMany(User::class, 'solicitud_user', 'solicitud_id', 'user_id')
+            ->withPivot(['rol', 'invitado_por'])
+            ->withTimestamps();
+    }
+
+    public function invitaciones(): HasMany
+    {
+        return $this->hasMany(Invitacion::class);
     }
 }
